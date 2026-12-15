@@ -55,6 +55,8 @@ aws cloudformation deploy --region us-east-1 --stack-name autoagentfw-cgw-vpn \
 
 Two VPNs = 4 tunnels, all BGP.
 
+Current TGW `tgw-0014a466e48211b51`: Amazon ASN **65100**, VPN ECMP **enabled**, default route-table association/propagation **disabled**. So each VPN attachment must be associated and propagated manually (below).
+
 **With ECMP** (active/active across tunnels, aggregate bandwidth):
 ```bash
 aws ec2 modify-transit-gateway --region us-east-1 --transit-gateway-id <tgw-id> \
