@@ -73,9 +73,20 @@ aws ec2 modify-transit-gateway --region us-east-1 --transit-gateway-id <tgw-id> 
 ```
 - TGW picks one best path. To control which one, AS-path prepend on the backup tunnels from the firewall (e.g. VPN1-T1 none, VPN1-T2 +1, VPN2-T1 +2, VPN2-T2 +3), and use local-preference on inbound routes.
 
-**TGW route tables** — stack 02 creates and wires these automatically:
-- `<prefix>-tgw-rt-vpn`: both VPN attachments **associated**. Later, propagate the spoke VPC attachments into it.
-- `<prefix>-tgw-rt-spoke`: both VPN attachments **propagated**. Later, associate the spoke VPC attachments with it.
+**TGW route tables (route domains, per the design diagram)** — stack 02 creates and wires these:
+
+| Route table | Associated | Contents |
+|---|---|---|
+| `<prefix>-tgw-rt-fw-agent-zone` | VPN 1 (→ firewall Agent Zone) | Only routes to Green Agent IP space. Propagate the Green Agent VPC attachment here later. |
+| `<prefix>-tgw-rt-fw-trusted-zone` | VPN 2 (→ firewall Trusted Zone) | Green Agent CIDR blackholed (set `GreenAgentCidr`). All other SLM routes: propagate the other spoke attachments here later. |
+
+Spoke route domains (existing/later, not in this stack):
+- Green Agent VPC RT: default route via VPN 1 (propagate VPN 1 here), so all agent traffic hits the Agent Zone.
+- Green VPC and Blue/Green VPC RTs: blackhole Green Agent CIDR; propagate VPN 2 (learns the Agent NAT IP space the firewall advertises).
+
+With ECMP enabled, each VPN's 2 tunnels are used active/active. ECMP does not span the two VPNs, because each is in its own route domain.
+
+Firewall side: VPN 1 tunnels in the Agent zone, VPN 2 tunnels in the Trusted zone. NAT agent traffic to the Agent NAT IP space and advertise that space over VPN 2's BGP only.
 
 Manual equivalent, for reference:
 ```bash

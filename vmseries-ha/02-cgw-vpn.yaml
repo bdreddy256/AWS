@@ -2,7 +2,7 @@ AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
   Customer Gateway (floating untrust EIP of the VM-Series HA pair) and two
   BGP site-to-site VPN connections to an existing Transit Gateway, plus two new
-  TGW route tables (VPN RT: both VPNs associated; Spoke RT: both VPNs propagated).
+  TGW route tables: FW Agent Zone (VPN 1) and FW Trusted Zone (VPN 2).
 
 Parameters:
   NamePrefix:
@@ -19,6 +19,13 @@ Parameters:
   TransitGatewayId:
     Type: String
     AllowedPattern: "^tgw-[0-9a-f]+$"
+  GreenAgentCidr:
+    Type: String
+    Default: ""
+    Description: Optional. Green Agent VPC CIDR; blackholed in the FW Trusted Zone route table.
+
+Conditions:
+  HasGreenAgentCidr: !Not [!Equals [!Ref GreenAgentCidr, ""]]
 
 Resources:
   CustomerGateway:
@@ -37,7 +44,7 @@ Resources:
       CustomerGatewayId: !Ref CustomerGateway
       TransitGatewayId: !Ref TransitGatewayId
       StaticRoutesOnly: false
-      Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-vpn-1" }]
+      Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-vpn-1-agent" }]
 
   VpnConnection2:
     Type: AWS::EC2::VPNConnection
@@ -46,23 +53,32 @@ Resources:
       CustomerGatewayId: !Ref CustomerGateway
       TransitGatewayId: !Ref TransitGatewayId
       StaticRoutesOnly: false
-      Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-vpn-2" }]
+      Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-vpn-2-trusted" }]
 
-  # ---------------- TGW route tables ----------------
-  # VPN RT: associated with both VPN attachments (spoke VPC attachments propagate here later).
-  # Spoke RT: both VPNs propagate here (spoke VPC attachments associate here later).
-  # Both VPNs propagating into the same RT is what lets TGW ECMP across all 4 tunnels.
-  VpnRouteTable:
+  # ---------------- TGW route tables (route domains) ----------------
+  # VPN 1 -> firewall Agent Zone. Its RT should hold only routes to Green Agent IP space
+  #   (propagate the Green Agent VPC attachment here later).
+  # VPN 2 -> firewall Trusted Zone. Its RT blackholes Green Agent IP space and holds all
+  #   other SLM routes (propagate the other spoke attachments here later).
+  AgentZoneRouteTable:
     Type: AWS::EC2::TransitGatewayRouteTable
     Properties:
       TransitGatewayId: !Ref TransitGatewayId
-      Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-tgw-rt-vpn" }]
+      Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-tgw-rt-fw-agent-zone" }]
 
-  SpokeRouteTable:
+  TrustedZoneRouteTable:
     Type: AWS::EC2::TransitGatewayRouteTable
     Properties:
       TransitGatewayId: !Ref TransitGatewayId
-      Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-tgw-rt-spoke" }]
+      Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-tgw-rt-fw-trusted-zone" }]
+
+  TrustedZoneAgentBlackhole:
+    Type: AWS::EC2::TransitGatewayRoute
+    Condition: HasGreenAgentCidr
+    Properties:
+      TransitGatewayRouteTableId: !Ref TrustedZoneRouteTable
+      DestinationCidrBlock: !Ref GreenAgentCidr
+      Blackhole: true
 
   # CloudFormation does not expose a VPN's TGW attachment ID; look it up.
   AttachmentLookupRole:
@@ -130,30 +146,18 @@ Resources:
   Vpn1Association:
     Type: AWS::EC2::TransitGatewayRouteTableAssociation
     Properties:
-      TransitGatewayRouteTableId: !Ref VpnRouteTable
+      TransitGatewayRouteTableId: !Ref AgentZoneRouteTable
       TransitGatewayAttachmentId: !GetAtt Vpn1Attachment.AttachmentId
 
   Vpn2Association:
     Type: AWS::EC2::TransitGatewayRouteTableAssociation
     Properties:
-      TransitGatewayRouteTableId: !Ref VpnRouteTable
-      TransitGatewayAttachmentId: !GetAtt Vpn2Attachment.AttachmentId
-
-  Vpn1Propagation:
-    Type: AWS::EC2::TransitGatewayRouteTablePropagation
-    Properties:
-      TransitGatewayRouteTableId: !Ref SpokeRouteTable
-      TransitGatewayAttachmentId: !GetAtt Vpn1Attachment.AttachmentId
-
-  Vpn2Propagation:
-    Type: AWS::EC2::TransitGatewayRouteTablePropagation
-    Properties:
-      TransitGatewayRouteTableId: !Ref SpokeRouteTable
+      TransitGatewayRouteTableId: !Ref TrustedZoneRouteTable
       TransitGatewayAttachmentId: !GetAtt Vpn2Attachment.AttachmentId
 
 Outputs:
-  VpnRouteTableId: { Value: !Ref VpnRouteTable }
-  SpokeRouteTableId: { Value: !Ref SpokeRouteTable }
+  AgentZoneRouteTableId: { Value: !Ref AgentZoneRouteTable }
+  TrustedZoneRouteTableId: { Value: !Ref TrustedZoneRouteTable }
   Vpn1AttachmentId: { Value: !GetAtt Vpn1Attachment.AttachmentId }
   Vpn2AttachmentId: { Value: !GetAtt Vpn2Attachment.AttachmentId }
   CustomerGatewayId: { Value: !Ref CustomerGateway }
