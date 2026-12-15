@@ -1,0 +1,18 @@
+[
+  {"ParameterKey": "NamePrefix",             "ParameterValue": "autoagentfw"},
+  {"ParameterKey": "VpcId",                  "ParameterValue": "vpc-0821aa76fa07c0ad7"},
+  {"ParameterKey": "MgmtSubnetId",           "ParameterValue": "subnet-09d47ea33d26fe24c"},
+  {"ParameterKey": "Ha2SubnetId",            "ParameterValue": "subnet-0d06e3dab91137bd2"},
+  {"ParameterKey": "UntrustSubnetId",        "ParameterValue": "subnet-0233605a0bfb89375"},
+  {"ParameterKey": "TrustSubnetId",          "ParameterValue": "TBD-trust-subnet-id"},
+  {"ParameterKey": "UntrustEipAllocationId", "ParameterValue": "TBD-eipalloc-for-34.195.172.41"},
+  {"ParameterKey": "AmiId",                  "ParameterValue": "TBD-ami-id"},
+  {"ParameterKey": "InstanceType",           "ParameterValue": "m5.xlarge"},
+  {"ParameterKey": "KeyName",                "ParameterValue": "TBD-existing-key-pair"},
+  {"ParameterKey": "Fw1Hostname",            "ParameterValue": "fw01"},
+  {"ParameterKey": "Fw2Hostname",            "ParameterValue": "fw02"},
+  {"ParameterKey": "AdminCidr",              "ParameterValue": "10.0.0.0/8"},
+  {"ParameterKey": "VpnPeerCidr",            "ParameterValue": "0.0.0.0/0"},
+  {"ParameterKey": "TrustAllowedCidr",       "ParameterValue": "10.0.0.0/8"},
+  {"ParameterKey": "BootstrapEnabled",       "ParameterValue": "false"}
+]

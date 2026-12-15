@@ -1,0 +1,53 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Customer Gateway (floating untrust EIP of the VM-Series HA pair) and two
+  BGP site-to-site VPN connections to an existing Transit Gateway.
+
+Parameters:
+  NamePrefix:
+    Type: String
+    Default: vmseries
+  CustomerGatewayIp:
+    Type: String
+    Description: Public IP of the floating untrust EIP (same EIP used in stack 01).
+    AllowedPattern: "^\\d{1,3}(\\.\\d{1,3}){3}$"
+  CustomerGatewayAsn:
+    Type: Number
+    Default: 65000
+    Description: Firewall BGP ASN. Must differ from the TGW Amazon-side ASN (default 64512).
+  TransitGatewayId:
+    Type: String
+    AllowedPattern: "^tgw-[0-9a-f]+$"
+
+Resources:
+  CustomerGateway:
+    Type: AWS::EC2::CustomerGateway
+    Properties:
+      Type: ipsec.1
+      IpAddress: !Ref CustomerGatewayIp
+      BgpAsn: !Ref CustomerGatewayAsn
+      Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-cgw" }]
+
+  # Tunnel inside CIDRs and PSKs are AWS-generated (no TunnelOptions set).
+  VpnConnection1:
+    Type: AWS::EC2::VPNConnection
+    Properties:
+      Type: ipsec.1
+      CustomerGatewayId: !Ref CustomerGateway
+      TransitGatewayId: !Ref TransitGatewayId
+      StaticRoutesOnly: false
+      Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-vpn-1" }]
+
+  VpnConnection2:
+    Type: AWS::EC2::VPNConnection
+    Properties:
+      Type: ipsec.1
+      CustomerGatewayId: !Ref CustomerGateway
+      TransitGatewayId: !Ref TransitGatewayId
+      StaticRoutesOnly: false
+      Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-vpn-2" }]
+
+Outputs:
+  CustomerGatewayId: { Value: !Ref CustomerGateway }
+  VpnConnection1Id: { Value: !Ref VpnConnection1 }
+  VpnConnection2Id: { Value: !Ref VpnConnection2 }

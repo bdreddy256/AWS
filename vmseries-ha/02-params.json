@@ -1,0 +1,6 @@
+[
+  {"ParameterKey": "NamePrefix",         "ParameterValue": "autoagentfw"},
+  {"ParameterKey": "CustomerGatewayIp",  "ParameterValue": "34.195.172.41"},
+  {"ParameterKey": "CustomerGatewayAsn", "ParameterValue": "65000"},
+  {"ParameterKey": "TransitGatewayId",   "ParameterValue": "TBD-tgw-id"}
+]

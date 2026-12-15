@@ -1,0 +1,472 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Palo Alto VM-Series active/passive HA pair in a single AZ (secondary IP move),
+  ENIs, security groups, IAM role/instance profile and S3 bootstrap bucket.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Network }
+        Parameters: [VpcId, MgmtSubnetId, Ha2SubnetId, UntrustSubnetId, TrustSubnetId, UntrustEipAllocationId]
+      - Label: { default: Instances }
+        Parameters: [AmiId, InstanceType, KeyName, Fw1Hostname, Fw2Hostname, RootVolumeSize, ImdsHttpTokens]
+      - Label: { default: Security group sources }
+        Parameters: [AdminCidr, VpnPeerCidr, TrustAllowedCidr]
+      - Label: { default: Optional user-data (Panorama / S3 bootstrap) }
+        Parameters: [PanoramaServer, PanoramaServer2, PanoramaAuthKey, DeviceGroup, TemplateStack, BootstrapEnabled]
+      - Label: { default: Naming }
+        Parameters: [NamePrefix]
+
+Parameters:
+  NamePrefix:
+    Type: String
+    Default: vmseries
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  MgmtSubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: Management subnet (us-east-1a). Must route 0.0.0.0/0 to the NAT gateway.
+  Ha2SubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: HA2 subnet (us-east-1a).
+  UntrustSubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: Untrust/public subnet (us-east-1a). Routes 0.0.0.0/0 to the IGW.
+  TrustSubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: Trust/private subnet (us-east-1a).
+  UntrustEipAllocationId:
+    Type: String
+    Description: Allocation ID (eipalloc-...) of the existing floating untrust EIP (also the Customer Gateway IP).
+    AllowedPattern: "^eipalloc-[0-9a-f]+$"
+  AmiId:
+    Type: AWS::EC2::Image::Id
+    Description: VM-Series BYOL AMI ID for PAN-OS 11.1.13-h17 in us-east-1.
+  InstanceType:
+    Type: String
+    Default: m5.xlarge
+    AllowedValues: [m5.xlarge, m5.2xlarge]
+    Description: Both support 4 ENIs. m5.xlarge = 4 vCPU/16 GiB, m5.2xlarge = 8 vCPU/32 GiB.
+  KeyName:
+    Type: AWS::EC2::KeyPair::KeyName
+  Fw1Hostname:
+    Type: String
+    Default: fw01
+  Fw2Hostname:
+    Type: String
+    Default: fw02
+  RootVolumeSize:
+    Type: Number
+    Default: 60
+    MinValue: 60
+  ImdsHttpTokens:
+    Type: String
+    Default: required
+    AllowedValues: [required, optional]
+    Description: required = IMDSv2 only.
+  AdminCidr:
+    Type: String
+    Description: CIDR allowed to reach management (HTTPS/SSH), e.g. Panorama/admin networks.
+    AllowedPattern: "^\\d{1,3}(\\.\\d{1,3}){3}/\\d{1,2}$"
+  VpnPeerCidr:
+    Type: String
+    Default: 0.0.0.0/0
+    Description: Source for IKE/NAT-T/ESP on untrust. Tighten to the AWS VPN tunnel outside IPs after the VPNs exist.
+    AllowedPattern: "^\\d{1,3}(\\.\\d{1,3}){3}/\\d{1,2}$"
+  TrustAllowedCidr:
+    Type: String
+    Default: 10.0.0.0/8
+    Description: Internal networks allowed into the trust interface.
+    AllowedPattern: "^\\d{1,3}(\\.\\d{1,3}){3}/\\d{1,2}$"
+  PanoramaServer:
+    Type: String
+    Default: ""
+    Description: Optional. Primary Panorama IP/FQDN. Takes effect only once the firewall is licensed.
+  PanoramaServer2:
+    Type: String
+    Default: ""
+  PanoramaAuthKey:
+    Type: String
+    Default: ""
+    NoEcho: true
+    Description: Optional. Panorama device registration auth key.
+  DeviceGroup:
+    Type: String
+    Default: ""
+  TemplateStack:
+    Type: String
+    Default: ""
+  BootstrapEnabled:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: true = point user-data at s3://<bucket>/<hostname>/ for bootstrap.
+
+Conditions:
+  HasPanorama: !Not [!Equals [!Ref PanoramaServer, ""]]
+  HasPanorama2: !Not [!Equals [!Ref PanoramaServer2, ""]]
+  HasAuthKey: !Not [!Equals [!Ref PanoramaAuthKey, ""]]
+  HasDg: !Not [!Equals [!Ref DeviceGroup, ""]]
+  HasTpl: !Not [!Equals [!Ref TemplateStack, ""]]
+  UseBootstrap: !Equals [!Ref BootstrapEnabled, "true"]
+
+Resources:
+  # ---------------- S3 bootstrap bucket ----------------
+  BootstrapBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "${NamePrefix}-bootstrap-${AWS::AccountId}-${AWS::Region}"
+      VersioningConfiguration: { Status: Enabled }
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
+
+  BootstrapBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref BootstrapBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource: [!GetAtt BootstrapBucket.Arn, !Sub "${BootstrapBucket.Arn}/*"]
+            Condition: { Bool: { "aws:SecureTransport": "false" } }
+
+  # ---------------- IAM ----------------
+  FirewallRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${NamePrefix}-fw-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: vmseries-ha
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: HaSecondaryIpMove
+                Effect: Allow
+                Action:
+                  - ec2:AssignPrivateIpAddresses
+                  - ec2:UnassignPrivateIpAddresses
+                  - ec2:AssociateAddress
+                  - ec2:DisassociateAddress
+                  - ec2:DescribeAddresses
+                  - ec2:DescribeInstances
+                  - ec2:DescribeInstanceAttribute
+                  - ec2:DescribeNetworkInterfaces
+                  - ec2:DescribeNetworkInterfaceAttribute
+                  - ec2:DescribeSubnets
+                  - ec2:DescribeRouteTables
+                  - ec2:ReplaceRoute
+                Resource: "*"
+              - Sid: CloudWatchMetrics
+                Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: "*"
+              - Sid: BootstrapRead
+                Effect: Allow
+                Action: [s3:ListBucket, s3:GetBucketLocation]
+                Resource: !GetAtt BootstrapBucket.Arn
+              - Sid: BootstrapGet
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub "${BootstrapBucket.Arn}/*"
+
+  FirewallInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub "${NamePrefix}-fw-profile"
+      Roles: [!Ref FirewallRole]
+
+  # ---------------- Security groups ----------------
+  MgmtSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: VM-Series management + HA1
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: !Ref AdminCidr, Description: HTTPS admin }
+        - { IpProtocol: tcp, FromPort: 22, ToPort: 22, CidrIp: !Ref AdminCidr, Description: SSH admin }
+        - { IpProtocol: icmp, FromPort: -1, ToPort: -1, CidrIp: !Ref AdminCidr, Description: ICMP admin }
+      SecurityGroupEgress:
+        - { IpProtocol: "-1", CidrIp: 0.0.0.0/0, Description: "Panorama, updates, S3, AWS APIs via NAT" }
+      Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-mgmt-sg" }]
+
+  MgmtSgHa1Tcp:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref MgmtSg
+      SourceSecurityGroupId: !Ref MgmtSg
+      IpProtocol: tcp
+      FromPort: 28769
+      ToPort: 28770
+      Description: HA1 / HA1 backup between peers
+  MgmtSgHa1Ctrl:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref MgmtSg
+      SourceSecurityGroupId: !Ref MgmtSg
+      IpProtocol: tcp
+      FromPort: 28260
+      ToPort: 28260
+      Description: HA1 control between peers
+  MgmtSgHa1Enc:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref MgmtSg
+      SourceSecurityGroupId: !Ref MgmtSg
+      IpProtocol: tcp
+      FromPort: 28
+      ToPort: 28
+      Description: HA1 encrypted between peers
+  MgmtSgHa1Icmp:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref MgmtSg
+      SourceSecurityGroupId: !Ref MgmtSg
+      IpProtocol: icmp
+      FromPort: -1
+      ToPort: -1
+      Description: HA1 heartbeat between peers
+
+  Ha2Sg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: VM-Series HA2 (session sync)
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - { IpProtocol: "-1", CidrIp: 0.0.0.0/0 }
+      Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-ha2-sg" }]
+  Ha2SgUdp:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref Ha2Sg
+      SourceSecurityGroupId: !Ref Ha2Sg
+      IpProtocol: udp
+      FromPort: 29281
+      ToPort: 29281
+      Description: HA2 UDP transport
+  Ha2SgIp:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref Ha2Sg
+      SourceSecurityGroupId: !Ref Ha2Sg
+      IpProtocol: "99"
+      Description: HA2 IP transport
+  Ha2SgIcmp:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref Ha2Sg
+      SourceSecurityGroupId: !Ref Ha2Sg
+      IpProtocol: icmp
+      FromPort: -1
+      ToPort: -1
+      Description: HA2 keep-alive
+
+  UntrustSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: VM-Series untrust (IPsec to TGW VPN)
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - { IpProtocol: udp, FromPort: 500, ToPort: 500, CidrIp: !Ref VpnPeerCidr, Description: IKE }
+        - { IpProtocol: udp, FromPort: 4500, ToPort: 4500, CidrIp: !Ref VpnPeerCidr, Description: NAT-T }
+        - { IpProtocol: "50", CidrIp: !Ref VpnPeerCidr, Description: ESP }
+      SecurityGroupEgress:
+        - { IpProtocol: "-1", CidrIp: 0.0.0.0/0 }
+      Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-untrust-sg" }]
+
+  TrustSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: VM-Series trust (internal)
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - { IpProtocol: "-1", CidrIp: !Ref TrustAllowedCidr, Description: Internal networks }
+      SecurityGroupEgress:
+        - { IpProtocol: "-1", CidrIp: 0.0.0.0/0 }
+      Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-trust-sg" }]
+
+  # ---------------- ENIs: FW1 (initial active, holds floating IPs) ----------------
+  Fw1MgmtEni:
+    Type: AWS::EC2::NetworkInterface
+    Properties:
+      SubnetId: !Ref MgmtSubnetId
+      GroupSet: [!Ref MgmtSg]
+      Description: fw1 eth0 mgmt/HA1
+      Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-${Fw1Hostname}-mgmt" }]
+  Fw1Ha2Eni:
+    Type: AWS::EC2::NetworkInterface
+    Properties:
+      SubnetId: !Ref Ha2SubnetId
+      GroupSet: [!Ref Ha2Sg]
+      SourceDestCheck: false
+      Description: fw1 ethernet1/1 HA2
+      Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-${Fw1Hostname}-ha2" }]
+  Fw1UntrustEni:
+    Type: AWS::EC2::NetworkInterface
+    Properties:
+      SubnetId: !Ref UntrustSubnetId
+      GroupSet: [!Ref UntrustSg]
+      SourceDestCheck: false
+      SecondaryPrivateIpAddressCount: 1
+      Description: fw1 ethernet1/2 untrust (secondary IP = floating)
+      Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-${Fw1Hostname}-untrust" }]
+  Fw1TrustEni:
+    Type: AWS::EC2::NetworkInterface
+    Properties:
+      SubnetId: !Ref TrustSubnetId
+      GroupSet: [!Ref TrustSg]
+      SourceDestCheck: false
+      SecondaryPrivateIpAddressCount: 1
+      Description: fw1 ethernet1/3 trust (secondary IP = floating)
+      Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-${Fw1Hostname}-trust" }]
+
+  # ---------------- ENIs: FW2 (initial passive) ----------------
+  Fw2MgmtEni:
+    Type: AWS::EC2::NetworkInterface
+    Properties:
+      SubnetId: !Ref MgmtSubnetId
+      GroupSet: [!Ref MgmtSg]
+      Description: fw2 eth0 mgmt/HA1
+      Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-${Fw2Hostname}-mgmt" }]
+  Fw2Ha2Eni:
+    Type: AWS::EC2::NetworkInterface
+    Properties:
+      SubnetId: !Ref Ha2SubnetId
+      GroupSet: [!Ref Ha2Sg]
+      SourceDestCheck: false
+      Description: fw2 ethernet1/1 HA2
+      Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-${Fw2Hostname}-ha2" }]
+  Fw2UntrustEni:
+    Type: AWS::EC2::NetworkInterface
+    Properties:
+      SubnetId: !Ref UntrustSubnetId
+      GroupSet: [!Ref UntrustSg]
+      SourceDestCheck: false
+      Description: fw2 ethernet1/2 untrust
+      Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-${Fw2Hostname}-untrust" }]
+  Fw2TrustEni:
+    Type: AWS::EC2::NetworkInterface
+    Properties:
+      SubnetId: !Ref TrustSubnetId
+      GroupSet: [!Ref TrustSg]
+      SourceDestCheck: false
+      Description: fw2 ethernet1/3 trust
+      Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-${Fw2Hostname}-trust" }]
+
+  # Floating untrust EIP -> FW1 untrust secondary IP. PAN-OS moves it on failover.
+  # If the EIP is already associated elsewhere, disassociate it first.
+  UntrustEipAssociation:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      AllocationId: !Ref UntrustEipAllocationId
+      NetworkInterfaceId: !Ref Fw1UntrustEni
+      PrivateIpAddress: !Select [0, !GetAtt Fw1UntrustEni.SecondaryPrivateIpAddresses]
+
+  # ---------------- Launch template (shared) ----------------
+  FwLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub "${NamePrefix}-fw-lt"
+      LaunchTemplateData:
+        ImageId: !Ref AmiId
+        InstanceType: !Ref InstanceType
+        KeyName: !Ref KeyName
+        IamInstanceProfile: { Arn: !GetAtt FirewallInstanceProfile.Arn }
+        DisableApiTermination: true
+        EbsOptimized: true
+        MetadataOptions:
+          HttpTokens: !Ref ImdsHttpTokens
+          HttpEndpoint: enabled
+          HttpPutResponseHopLimit: 2
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs:
+              VolumeSize: !Ref RootVolumeSize
+              VolumeType: gp3
+              Encrypted: true
+              DeleteOnTermination: true
+
+  Fw1Instance:
+    Type: AWS::EC2::Instance
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref FwLaunchTemplate
+        Version: !GetAtt FwLaunchTemplate.LatestVersionNumber
+      NetworkInterfaces:
+        - { NetworkInterfaceId: !Ref Fw1MgmtEni, DeviceIndex: "0" }
+        - { NetworkInterfaceId: !Ref Fw1Ha2Eni, DeviceIndex: "1" }
+        - { NetworkInterfaceId: !Ref Fw1UntrustEni, DeviceIndex: "2" }
+        - { NetworkInterfaceId: !Ref Fw1TrustEni, DeviceIndex: "3" }
+      UserData:
+        Fn::Base64: !Join
+          - ""
+          - - !Sub "hostname=${Fw1Hostname}\n"
+            - !If [UseBootstrap, !Sub "vmseries-bootstrap-aws-s3bucket=${BootstrapBucket}/${Fw1Hostname}\n", ""]
+            - !If [HasPanorama, !Sub "panorama-server=${PanoramaServer}\n", ""]
+            - !If [HasPanorama2, !Sub "panorama-server-2=${PanoramaServer2}\n", ""]
+            - !If [HasAuthKey, !Sub "auth-key=${PanoramaAuthKey}\n", ""]
+            - !If [HasDg, !Sub "dgname=${DeviceGroup}\n", ""]
+            - !If [HasTpl, !Sub "tplname=${TemplateStack}\n", ""]
+      Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-${Fw1Hostname}" }, { Key: HaRole, Value: active }]
+
+  Fw2Instance:
+    Type: AWS::EC2::Instance
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref FwLaunchTemplate
+        Version: !GetAtt FwLaunchTemplate.LatestVersionNumber
+      NetworkInterfaces:
+        - { NetworkInterfaceId: !Ref Fw2MgmtEni, DeviceIndex: "0" }
+        - { NetworkInterfaceId: !Ref Fw2Ha2Eni, DeviceIndex: "1" }
+        - { NetworkInterfaceId: !Ref Fw2UntrustEni, DeviceIndex: "2" }
+        - { NetworkInterfaceId: !Ref Fw2TrustEni, DeviceIndex: "3" }
+      UserData:
+        Fn::Base64: !Join
+          - ""
+          - - !Sub "hostname=${Fw2Hostname}\n"
+            - !If [UseBootstrap, !Sub "vmseries-bootstrap-aws-s3bucket=${BootstrapBucket}/${Fw2Hostname}\n", ""]
+            - !If [HasPanorama, !Sub "panorama-server=${PanoramaServer}\n", ""]
+            - !If [HasPanorama2, !Sub "panorama-server-2=${PanoramaServer2}\n", ""]
+            - !If [HasAuthKey, !Sub "auth-key=${PanoramaAuthKey}\n", ""]
+            - !If [HasDg, !Sub "dgname=${DeviceGroup}\n", ""]
+            - !If [HasTpl, !Sub "tplname=${TemplateStack}\n", ""]
+      Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-${Fw2Hostname}" }, { Key: HaRole, Value: passive }]
+
+Outputs:
+  Fw1InstanceId: { Value: !Ref Fw1Instance }
+  Fw2InstanceId: { Value: !Ref Fw2Instance }
+  Fw1MgmtIp: { Value: !GetAtt Fw1MgmtEni.PrimaryPrivateIpAddress, Description: HA1 peer IP for fw2 }
+  Fw2MgmtIp: { Value: !GetAtt Fw2MgmtEni.PrimaryPrivateIpAddress, Description: HA1 peer IP for fw1 }
+  Fw1Ha2Ip: { Value: !GetAtt Fw1Ha2Eni.PrimaryPrivateIpAddress }
+  Fw2Ha2Ip: { Value: !GetAtt Fw2Ha2Eni.PrimaryPrivateIpAddress }
+  FloatingUntrustPrivateIp:
+    Value: !Select [0, !GetAtt Fw1UntrustEni.SecondaryPrivateIpAddresses]
+    Description: Configure as ethernet1/2 IP in PAN-OS (moves on failover; EIP follows)
+  FloatingTrustPrivateIp:
+    Value: !Select [0, !GetAtt Fw1TrustEni.SecondaryPrivateIpAddresses]
+    Description: Configure as ethernet1/3 IP in PAN-OS (moves on failover)
+  Fw1UntrustEniId: { Value: !Ref Fw1UntrustEni }
+  Fw2UntrustEniId: { Value: !Ref Fw2UntrustEni }
+  Fw1TrustEniId: { Value: !Ref Fw1TrustEni }
+  Fw2TrustEniId: { Value: !Ref Fw2TrustEni }
+  BootstrapBucketName: { Value: !Ref BootstrapBucket }
+  FirewallRoleArn: { Value: !GetAtt FirewallRole.Arn }
