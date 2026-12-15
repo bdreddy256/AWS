@@ -1,7 +1,8 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
   Customer Gateway (floating untrust EIP of the VM-Series HA pair) and two
-  BGP site-to-site VPN connections to an existing Transit Gateway.
+  BGP site-to-site VPN connections to an existing Transit Gateway, plus two new
+  TGW route tables (VPN RT: both VPNs associated; Spoke RT: both VPNs propagated).
 
 Parameters:
   NamePrefix:
@@ -47,7 +48,114 @@ Resources:
       StaticRoutesOnly: false
       Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-vpn-2" }]
 
+  # ---------------- TGW route tables ----------------
+  # VPN RT: associated with both VPN attachments (spoke VPC attachments propagate here later).
+  # Spoke RT: both VPNs propagate here (spoke VPC attachments associate here later).
+  # Both VPNs propagating into the same RT is what lets TGW ECMP across all 4 tunnels.
+  VpnRouteTable:
+    Type: AWS::EC2::TransitGatewayRouteTable
+    Properties:
+      TransitGatewayId: !Ref TransitGatewayId
+      Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-tgw-rt-vpn" }]
+
+  SpokeRouteTable:
+    Type: AWS::EC2::TransitGatewayRouteTable
+    Properties:
+      TransitGatewayId: !Ref TransitGatewayId
+      Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-tgw-rt-spoke" }]
+
+  # CloudFormation does not expose a VPN's TGW attachment ID; look it up.
+  AttachmentLookupRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: describe-tgw-attachments
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ec2:DescribeTransitGatewayAttachments
+                Resource: "*"
+
+  AttachmentLookupFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 300
+      Role: !GetAtt AttachmentLookupRole.Arn
+      Code:
+        ZipFile: |
+          import time, boto3, cfnresponse
+          ec2 = boto3.client("ec2")
+          def handler(event, context):
+              try:
+                  if event["RequestType"] == "Delete":
+                      return cfnresponse.send(event, context, cfnresponse.SUCCESS, {})
+                  vpn = event["ResourceProperties"]["VpnConnectionId"]
+                  for _ in range(50):
+                      r = ec2.describe_transit_gateway_attachments(Filters=[
+                          {"Name": "resource-id", "Values": [vpn]},
+                          {"Name": "resource-type", "Values": ["vpn"]},
+                          {"Name": "state", "Values": ["available", "pending"]}])
+                      a = r["TransitGatewayAttachments"]
+                      if a and a[0]["State"] == "available":
+                          att = a[0]["TransitGatewayAttachmentId"]
+                          return cfnresponse.send(event, context, cfnresponse.SUCCESS, {"AttachmentId": att}, att)
+                      time.sleep(5)
+                  raise Exception("TGW attachment for %s not available" % vpn)
+              except Exception as e:
+                  cfnresponse.send(event, context, cfnresponse.FAILED, {}, reason=str(e))
+
+  Vpn1Attachment:
+    Type: Custom::TgwVpnAttachment
+    Properties:
+      ServiceToken: !GetAtt AttachmentLookupFunction.Arn
+      VpnConnectionId: !Ref VpnConnection1
+
+  Vpn2Attachment:
+    Type: Custom::TgwVpnAttachment
+    Properties:
+      ServiceToken: !GetAtt AttachmentLookupFunction.Arn
+      VpnConnectionId: !Ref VpnConnection2
+
+  Vpn1Association:
+    Type: AWS::EC2::TransitGatewayRouteTableAssociation
+    Properties:
+      TransitGatewayRouteTableId: !Ref VpnRouteTable
+      TransitGatewayAttachmentId: !GetAtt Vpn1Attachment.AttachmentId
+
+  Vpn2Association:
+    Type: AWS::EC2::TransitGatewayRouteTableAssociation
+    Properties:
+      TransitGatewayRouteTableId: !Ref VpnRouteTable
+      TransitGatewayAttachmentId: !GetAtt Vpn2Attachment.AttachmentId
+
+  Vpn1Propagation:
+    Type: AWS::EC2::TransitGatewayRouteTablePropagation
+    Properties:
+      TransitGatewayRouteTableId: !Ref SpokeRouteTable
+      TransitGatewayAttachmentId: !GetAtt Vpn1Attachment.AttachmentId
+
+  Vpn2Propagation:
+    Type: AWS::EC2::TransitGatewayRouteTablePropagation
+    Properties:
+      TransitGatewayRouteTableId: !Ref SpokeRouteTable
+      TransitGatewayAttachmentId: !GetAtt Vpn2Attachment.AttachmentId
+
 Outputs:
+  VpnRouteTableId: { Value: !Ref VpnRouteTable }
+  SpokeRouteTableId: { Value: !Ref SpokeRouteTable }
+  Vpn1AttachmentId: { Value: !GetAtt Vpn1Attachment.AttachmentId }
+  Vpn2AttachmentId: { Value: !GetAtt Vpn2Attachment.AttachmentId }
   CustomerGatewayId: { Value: !Ref CustomerGateway }
   VpnConnection1Id: { Value: !Ref VpnConnection1 }
   VpnConnection2Id: { Value: !Ref VpnConnection2 }

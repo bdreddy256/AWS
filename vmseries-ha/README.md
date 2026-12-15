@@ -3,7 +3,7 @@
 | File | What it creates |
 |---|---|
 | `01-vmseries-ha.yaml` | 2 firewalls, 8 ENIs, floating secondary IPs, EIP association, 4 SGs, IAM role + instance profile, S3 bootstrap bucket |
-| `02-cgw-vpn.yaml` | Customer gateway (floating untrust EIP, ASN 65000) + 2 BGP VPN connections to the existing TGW |
+| `02-cgw-vpn.yaml` | Customer gateway (floating untrust EIP, ASN 65000), 2 BGP VPN connections to the existing TGW, 2 new TGW route tables with VPN association/propagation |
 
 Deploy 01 first. Deploy 02 once the firewalls are up.
 
@@ -14,7 +14,7 @@ Deploy 01 first. Deploy 02 once the firewalls are up.
 | eth0 | management (HA1) | mgmt 10.159.251.0/27 | outbound via NAT GW |
 | eth1 | ethernet1/1 HA2 | ha2 10.159.251.64/28 | HA2 transport: UDP or IP (Ethernet not supported in AWS) |
 | eth2 | ethernet1/2 untrust | untrust 10.159.251.96/27 | fw1 holds the floating secondary IP + EIP 34.195.172.41 |
-| eth3 | ethernet1/3 trust | TBD | fw1 holds the floating secondary IP |
+| eth3 | ethernet1/3 trust | tgw 10.159.251.160/28 (us-east-1a) | fw1 holds the floating secondary IP |
 
 On failover the passive peer calls `ec2:AssignPrivateIpAddresses` to take the secondary IPs, and the EIP moves with them.
 In PAN-OS, configure the **floating secondary IPs** (stack outputs) on ethernet1/2 and ethernet1/3, not the primary ENI IPs.
@@ -46,7 +46,8 @@ aws cloudformation deploy --region us-east-1 --stack-name autoagentfw-vmseries-h
 
 ```bash
 aws cloudformation deploy --region us-east-1 --stack-name autoagentfw-cgw-vpn \
-  --template-file 02-cgw-vpn.yaml --parameter-overrides file://02-params.json
+  --template-file 02-cgw-vpn.yaml --capabilities CAPABILITY_IAM \
+  --parameter-overrides file://02-params.json
 ```
 
 (`--parameter-overrides file://...json` needs AWS CLI v2.)
@@ -72,7 +73,11 @@ aws ec2 modify-transit-gateway --region us-east-1 --transit-gateway-id <tgw-id> 
 ```
 - TGW picks one best path. To control which one, AS-path prepend on the backup tunnels from the firewall (e.g. VPN1-T1 none, VPN1-T2 +1, VPN2-T1 +2, VPN2-T2 +3), and use local-preference on inbound routes.
 
-**TGW route tables** (needed in both cases, unless the TGW default association/propagation is on):
+**TGW route tables** — stack 02 creates and wires these automatically:
+- `<prefix>-tgw-rt-vpn`: both VPN attachments **associated**. Later, propagate the spoke VPC attachments into it.
+- `<prefix>-tgw-rt-spoke`: both VPN attachments **propagated**. Later, associate the spoke VPC attachments with it.
+
+Manual equivalent, for reference:
 ```bash
 ATT=$(aws ec2 describe-transit-gateway-attachments --region us-east-1 \
   --filters Name=resource-id,Values=<vpn-id> --query 'TransitGatewayAttachments[0].TransitGatewayAttachmentId' --output text)
